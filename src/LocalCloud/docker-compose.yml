@@ -1,0 +1,72 @@
+# LocalCloud: a local stand-in for Meadow.Cloud for testing Meadow.Core's cloud services.
+#
+#   docker compose up -d --build
+#
+# Services:
+#   mosquitto  - MQTT broker (commands + OTA notifications)            -> port 1883
+#   localcloud - provisioning/login, telemetry, packages/OTA, admin API -> port 5080
+#
+# Environment (set in the shell or in a .env file next to this one):
+#   LOCALCLOUD_PUBLIC_URL    URL the *device* uses for OTA downloads, e.g. http://192.168.1.50:5080
+#   LOCALCLOUD_STORE         host folder for devices, keys, packages and history (default ./store)
+#   LOCALCLOUD_REQUIRE_AUTH  true = devices must log in (UseAuthentication: true); default false
+#   LOCALCLOUD_DEFAULT_ORG   org for devices provisioned without one (default "local")
+#   MEADOW_FIRMWARE_DIR      Meadow CLI firmware cache, used to build app+OS bundles
+#                            (default: the macOS CLI cache; Linux: ~/.local/share/WildernessLabs/Firmware)
+#   MQTT_ADMIN_PASSWORD      broker admin password shared by both services
+#   HTTP_PORT / MQTT_PORT    host ports (default 5080 / 1883)
+name: localcloud
+
+x-mqtt-admin: &mqtt-admin
+  MQTT_ADMIN_USER: admin
+  MQTT_ADMIN_PASSWORD: "${MQTT_ADMIN_PASSWORD:-localcloud-admin}"
+
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2.0.20
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/mosquitto/entrypoint.sh"]
+    environment: *mqtt-admin
+    ports:
+      - "${MQTT_PORT:-1883}:1883"
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./mosquitto/entrypoint.sh:/mosquitto/entrypoint.sh:ro
+      - mosquitto-data:/mosquitto/data
+    healthcheck:
+      test: ["CMD-SHELL", "mosquitto_sub -u \"$$MQTT_ADMIN_USER\" -P \"$$MQTT_ADMIN_PASSWORD\" -t '$$SYS/broker/uptime' -C 1 -W 3"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  localcloud:
+    build:
+      context: ./LocalCloud.Server
+    restart: unless-stopped
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+    ports:
+      - "${HTTP_PORT:-5080}:8080"
+    environment:
+      LocalCloud__MqttHost: mosquitto
+      LocalCloud__MqttPort: "1883"
+      LocalCloud__MqttUsername: admin
+      LocalCloud__MqttPassword: "${MQTT_ADMIN_PASSWORD:-localcloud-admin}"
+      LocalCloud__RequireAuth: "${LOCALCLOUD_REQUIRE_AUTH:-false}"
+      LocalCloud__DefaultOrgId: "${LOCALCLOUD_DEFAULT_ORG:-local}"
+      LocalCloud__OrgId: "${LOCALCLOUD_ORG_ID:-}" # empty = literal "{OID}", what Core uses without auth
+      LocalCloud__PublicBaseUrl: "${LOCALCLOUD_PUBLIC_URL:-}"
+      LocalCloud__DataDirectory: /data
+      LocalCloud__FirmwareDirectory: /firmware
+      LocalCloud__MaxRecords: "${LOCALCLOUD_MAX_RECORDS:-10000}"
+    volumes:
+      # Host bind mount: devices, signing key, packages and history persist across
+      # restarts, rebuilds and `down -v`.
+      - "${LOCALCLOUD_STORE:-./store}:/data"
+      - "${MEADOW_FIRMWARE_DIR:-${HOME}/Library/Application Support/WildernessLabs/Firmware}:/firmware:ro"
+
+volumes:
+  # Broker state: queued messages for offline devices and the dynamic-security database.
+  # Device credentials are re-created on every login, so wiping this (down -v) is safe.
+  mosquitto-data:
